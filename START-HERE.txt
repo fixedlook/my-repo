@@ -1,0 +1,14 @@
+Chess Live Review 1.2.0 — Install
+
+1. Download and extract the ZIP.
+2. Open chrome://extensions in Chrome.
+3. Enable Developer Mode.
+4. Remove any older Chess Live Review card (especially version 1.1.0), so two copies cannot run together.
+5. Click Load unpacked.
+6. Select the extracted folder that directly contains manifest.json.
+7. Confirm the extension card says version 1.2.0, then open or refresh your chess game.
+
+The panel should say "Loading local Stockfish…" and then "Engine ready".
+No npm install, build step, account, or internet download is needed after downloading this ZIP.
+
+If you still see console messages such as "[CLR] graded" or "engine ready depth 10", the old extension is still running. Remove that older card and check that you selected the extracted 1.2.0 folder.

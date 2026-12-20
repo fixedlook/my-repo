@@ -1,8 +1,8 @@
-﻿{
+{
   "manifest_version": 3,
   "name": "Chess Live Review",
-  "version": "1.1.0",
-  "description": "Live move grades, eval bar, and accuracy overlay for chess.com and lichess.",
+  "version": "1.2.0",
+  "description": "Local Stockfish move grades, eval bar, and accuracy for chess.com and lichess.",
   "permissions": ["storage"],
   "host_permissions": [
     "https://*.chess.com/*",
@@ -14,7 +14,12 @@
         "https://*.chess.com/*",
         "https://*.lichess.org/*"
       ],
-      "js": ["engine/bridge.js", "content.js"],
+      "js": [
+        "vendor/chess.js",
+        "core.js",
+        "engine/bridge.js",
+        "content.js"
+      ],
       "css": ["overlay.css"],
       "run_at": "document_idle"
     }

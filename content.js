@@ -1,731 +1,347 @@
-﻿(function () {
+(function () {
   'use strict';
 
-  const CFG = { depth: 10, showBar: true, showGrades: true };
+  const Core = window.CLRCore;
+  if (!Core || !window.EngineBridge) {
+    console.error('[CLR] core.js and engine/bridge.js must load before content.js');
+    return;
+  }
+
+  const CFG = { depth: 12, showBar: true, showGrades: true };
   const ENGINE = new window.EngineBridge();
-  const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+  const SITE = location.hostname.includes('chess.com') ? 'chesscom' :
+    location.hostname.includes('lichess.org') ? 'lichess' : null;
 
   const state = {
+    pageKey: location.href,
+    entries: [],
+    moveKeys: [],
+    currentFen: Core.START_FEN,
+    positionCounts: new Map([[Core.positionKey(Core.START_FEN), 1]]),
+    processedCount: 0,
     moves: [],
     accuracies: { white: [], black: [] },
-    lastFen: START_FEN,
-    lastWhiteAdv: 0,
-    lastOpponentEpLoss: 0,
-    processedCount: 0,
+    analysisCache: new Map(),
+    lastAnalysis: null,
+    generation: 0,
     busy: false,
+    failed: false,
     engineReady: false,
-    badges: []
+    engineStarting: false,
+    badges: [],
+    badgeFrame: null
   };
 
-  const SITE = location.hostname.includes('chess.com') ? 'chesscom'
-             : location.hostname.includes('lichess.org') ? 'lichess'
-             : null;
-
-  // ---------- Deep DOM helpers ----------
+  // ---------- DOM helpers ----------
 
   function collectRoots(root = document, out = []) {
     if (!root) return out;
     out.push(root);
-    const walker = root.querySelectorAll ? root.querySelectorAll('*') : [];
-    for (const el of walker) {
-      if (el.shadowRoot) collectRoots(el.shadowRoot, out);
+    const elements = root.querySelectorAll ? root.querySelectorAll('*') : [];
+    for (const element of elements) {
+      if (element.shadowRoot) collectRoots(element.shadowRoot, out);
     }
     return out;
   }
 
   function deepQueryAll(selector) {
-    const roots = collectRoots(document);
     const seen = new Set();
-    const res = [];
-    for (const root of roots) {
-      const list = root.querySelectorAll ? root.querySelectorAll(selector) : [];
-      for (const el of list) {
-        if (!seen.has(el)) {
-          seen.add(el);
-          res.push(el);
+    const result = [];
+    for (const root of collectRoots(document)) {
+      const elements = root.querySelectorAll ? root.querySelectorAll(selector) : [];
+      for (const element of elements) {
+        if (!seen.has(element)) {
+          seen.add(element);
+          result.push(element);
         }
       }
     }
-    return res;
+    return result;
   }
 
-  function getBoardElement() {
-    return deepQueryAll('wc-chess-board, chess-board, .board, .cg-wrap')[0] || null;
-  }
+  function pieceLetterFromNode(element) {
+    if (!element) return '';
+    const nodes = [element];
+    if (element.querySelectorAll) {
+      nodes.push(...element.querySelectorAll(
+        'img, svg, wc-piece, use, [data-piece], [data-figurine], [class*="piece"], [class*="figurine"]'
+      ));
+    }
 
-  function pieceLetterFromNode(el) {
-    if (!el) return '';
-    const combined = [
-      el.getAttribute && (el.getAttribute('alt') || el.getAttribute('aria-label') || el.getAttribute('data-piece') || ''),
-      el.src || '',
-      el.className && typeof el.className === 'string' ? el.className : ''
-    ].join(' ').toLowerCase();
+    const names = { pawn: 'P', knight: 'N', bishop: 'B', rook: 'R', queen: 'Q', king: 'K' };
+    for (const node of nodes) {
+      const className = typeof node.className === 'string' ? node.className :
+        (node.getAttribute && node.getAttribute('class')) || '';
+      const values = [
+        node.getAttribute && node.getAttribute('alt'),
+        node.getAttribute && node.getAttribute('aria-label'),
+        node.getAttribute && node.getAttribute('data-piece'),
+        node.getAttribute && node.getAttribute('data-figurine'),
+        className,
+        node.src,
+        node.href,
+        node.style && node.style.backgroundImage
+      ].filter(Boolean);
 
-    if (/\bknight\b|\bn\b|wn|bn/.test(combined)) return 'N';
-    if (/\bbishop\b|\bb\b|wb|bb/.test(combined)) return 'B';
-    if (/\brook\b|\br\b|wr|br/.test(combined)) return 'R';
-    if (/\bqueen\b|\bq\b|wq|bq/.test(combined)) return 'Q';
-    if (/\bking\b|\bk\b|wk|bk/.test(combined)) return 'K';
+      for (const value of values) {
+        const text = String(value);
+        const lower = text.toLowerCase();
+        for (const [name, letter] of Object.entries(names)) {
+          if (new RegExp(`\\b${name}\\b`, 'i').test(lower)) return letter;
+        }
+        const code = lower.match(/(?:^|[^a-z])([wb])([pnbrqk])(?:[^a-z]|$)/);
+        if (code) return code[2].toUpperCase();
+        const pieceClass = lower.match(/(?:piece|figurine)[-_]([pnbrqk])(?:[^a-z]|$)/);
+        if (pieceClass) return pieceClass[1].toUpperCase();
+      }
+    }
     return '';
   }
 
-  function extractSanFromNode(el) {
-    let raw = (el.textContent || '').trim();
-    if (!raw) return '';
-    if (raw === 'O-O' || raw === 'O-O-O' || raw.includes('O-O')) return raw;
+  function extractSanFromNode(element) {
+    const target = element.querySelector &&
+      element.querySelector('.san[data-san], .san, [data-san]') || element;
+    const dataSan = target.getAttribute && (
+      target.getAttribute('data-san') || target.getAttribute('data-move')
+    );
+    let raw = String(dataSan || target.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!raw) return { plain: '', candidates: [] };
 
-    if (!/^[KQRBN]/.test(raw)) {
-      const icon = el.querySelector && el.querySelector('img, svg, wc-piece, [class*="piece"], use');
-      if (icon) {
-        const letter = pieceLetterFromNode(icon);
-        if (letter) raw = letter + raw.replace(/^[a-h]?x?/, m => m);
-      }
-      if (el.querySelector && !el.querySelector('img, svg, wc-piece')) {
-        const cls = (el.className && typeof el.className === 'string') ? el.className : '';
-        const letter = pieceLetterFromNode(el);
-        if (letter && !raw.startsWith(letter)) raw = letter + raw;
-      }
-    }
-    return raw;
+    raw = raw.replace(/^\s*\d+\s*\.(?:\.\.)?\s*/, '');
+    const plain = Core.cleanSan(raw);
+    // An explicit data-san attribute is authoritative. For text-only figurine
+    // markup, try both the icon-assisted and plain interpretations; legal move
+    // replay below decides which one is valid (notably for promotions).
+    if (dataSan) return { plain, candidates: [plain] };
+
+    const letter = pieceLetterFromNode(target);
+    const hasFigurine = /[♔♕♖♗♘♙♚♛♜♝♞♟]/.test(raw);
+    const canPrefix = letter && 'NBRQK'.includes(letter) &&
+      !/^[KQRBN]/.test(raw) && !/^O-O|^0-0/.test(raw) &&
+      !/=[QRBN]/i.test(raw) && !hasFigurine;
+    const prefixed = canPrefix ? Core.cleanSan(letter + raw) : '';
+    const candidates = [...new Set((prefixed ? [prefixed, plain] : [plain]).filter(Boolean))];
+    return { plain, candidates };
   }
 
   function getMoveElements() {
-    if (SITE === 'chesscom') {
-      let sanEls = deepQueryAll('.node .san, .node.san');
-      let out = [];
-      for (const el of sanEls) {
-        const raw = extractSanFromNode(el);
-        if (!raw || /^\d+\.?$/.test(raw) || raw === '...') continue;
-        out.push({ el, raw });
-      }
-      if (out.length) return out;
+    const groups = SITE === 'chesscom' ? [
+      'vertical-move-list [data-san], vertical-move-list .san, ' +
+        '.move-list [data-san], .move-list .san, .node [data-san], .node .san, .node.san',
+      'vertical-move-list .move:not(.move-number), .move-list .move:not(.move-number), ' +
+        '.node:not(.move-number), .move:not(.move-number)'
+    ] : SITE === 'lichess' ? [
+      '.moves [data-san], .moves .san, .move__san, kwdb [data-san], kwdb .san',
+      'kwdb'
+    ] : [];
 
-      const nodes = deepQueryAll('.node, .move');
-      for (const node of nodes) {
-        if (node.classList && node.classList.contains('move-number')) continue;
-        const innerSan = node.querySelector ? node.querySelectorAll('.san') : [];
-        const targets = innerSan.length ? Array.from(innerSan) : [node];
-        for (const t of targets) {
-          const raw = extractSanFromNode(t);
-          if (!raw || /^\d+\.?$/.test(raw) || raw === '...') continue;
-          out.push({ el: t, raw });
-        }
-      }
-      return out;
-    }
+    for (const selector of groups) {
+      const seen = new Set();
+      const entries = [];
+      for (const element of deepQueryAll(selector)) {
+        const target = element.querySelector &&
+          element.querySelector('.san[data-san], .san, [data-san]') || element;
+        if (seen.has(target)) continue;
+        if (target.closest('.clr-root, .variation, .variations, [data-clr-ignore]')) continue;
 
-    if (SITE === 'lichess') {
-      return deepQueryAll('.moves .san, .move__san, kwdb')
-        .map(el => ({ el, raw: extractSanFromNode(el) }))
-        .filter(x => x.raw && !/^\d+\.?$/.test(x.raw));
+        const extracted = extractSanFromNode(target);
+        const candidates = extracted.candidates.filter(candidate => Core.isSanLike(candidate));
+        if (!candidates.length) continue;
+        seen.add(target);
+        entries.push({
+          el: target,
+          raw: candidates[0],
+          alternatives: candidates.slice(1),
+          key: extracted.plain
+        });
+      }
+      if (entries.length) return entries;
     }
     return [];
   }
 
-  // ---------- Board DOM diff ----------
-
-  function pieceCodeFromEl(el) {
-    if (!el) return null;
-    const classes = [
-      el.dataset && (el.dataset.piece || el.dataset.figurine),
-      typeof el.className === 'string' ? el.className : ''
-    ].filter(Boolean).join(' ').toLowerCase();
-
-    for (const m of classes.matchAll(/\b([wb])([pnbrqk])\b/g)) {
-      return m[1] + m[2];
-    }
-    const src = (el.src || '').toLowerCase();
-    const sm = src.match(/\/([wb])([pnbrqk])\./);
-    if (sm) return sm[1] + sm[2];
-
-    const nameMap = { pawn: 'p', knight: 'n', bishop: 'b', rook: 'r', queen: 'q', king: 'k' };
-    const isBlack = /\bblack\b/.test(classes);
-    for (const [name, ch] of Object.entries(nameMap)) {
-      if (classes.includes(name)) return (isBlack ? 'b' : 'w') + ch;
-    }
-    return null;
-  }
-
-  function getBoardMapFromDom() {
-    const board = getBoardElement();
-    if (!board) return null;
-    const rect = board.getBoundingClientRect();
-    if (rect.width < 100 || rect.height < 100) return null;
-
-    const roots = [board];
-    if (board.shadowRoot) {
-      const walker = board.shadowRoot.querySelectorAll('*');
-      for (const el of walker) if (el.shadowRoot) roots.push(el.shadowRoot);
-    }
-
-    const map = {};
-    let count = 0;
-    const seen = new Set();
-    const sqW = rect.width / 8;
-    const sqH = rect.height / 8;
-
-    for (const root of roots) {
-      const els = root.querySelectorAll('[class*="piece"], [data-piece], wc-piece, .piece');
-      for (const el of els) {
-        if (seen.has(el)) continue;
-        seen.add(el);
-        const code = pieceCodeFromEl(el);
-        if (!code) continue;
-        const r = el.getBoundingClientRect();
-        if (r.width < 10 || r.height < 10) continue;
-        const cx = r.left + r.width / 2;
-        const cy = r.top + r.height / 2;
-        if (cx < rect.left - 8 || cx > rect.right + 8 || cy < rect.top - 8 || cy > rect.bottom + 8) continue;
-
-        let file = Math.floor((cx - rect.left) / sqW);
-        let rank = Math.floor((cy - rect.top) / sqH);
-        file = Math.max(0, Math.min(7, file));
-        rank = Math.max(0, Math.min(7, rank));
-
-        const flipped = board.classList.contains('flipped');
-        if (flipped) { file = 7 - file; rank = 7 - rank; }
-
-        const sq = String.fromCharCode(97 + file) + (8 - rank);
-        const color = code[0];
-        const type = code[1];
-        const ch = color === 'w' ? type.toUpperCase() : type;
-        if (!map[sq]) { map[sq] = ch; count++; }
+  function getBoardElement() {
+    let best = null;
+    let bestArea = 0;
+    for (const board of deepQueryAll('wc-chess-board, chess-board, .cg-wrap, .board')) {
+      const rect = board.getBoundingClientRect();
+      const area = rect.width * rect.height;
+      if (rect.width >= 100 && rect.height >= 100 && area > bestArea) {
+        best = board;
+        bestArea = area;
       }
     }
-    if (count < 16) return null;
-    return map;
+    return best;
   }
 
-  // ---------- FEN utilities ----------
-
-  function fenBoardToMap(fen) {
-    const [boardPart] = fen.split(' ');
-    const rows = boardPart.split('/');
-    const map = {};
-    for (let r = 0; r < 8; r++) {
-      let file = 0;
-      for (const ch of rows[r]) {
-        if (/\d/.test(ch)) { file += parseInt(ch, 10); continue; }
-        const sq = String.fromCharCode(97 + file) + (8 - r);
-        map[sq] = ch;
-        file++;
-      }
-    }
-    return map;
-  }
-
-  function mapToFenBoard(map) {
-    let out = '';
-    for (let r = 8; r >= 1; r--) {
-      let empty = 0;
-      for (let f = 0; f < 8; f++) {
-        const sq = String.fromCharCode(97 + f) + r;
-        const p = map[sq];
-        if (!p) { empty++; continue; }
-        if (empty) { out += empty; empty = 0; }
-        out += p;
-      }
-      if (empty) out += empty;
-      if (r > 1) out += '/';
-    }
-    return out;
-  }
-
-  function pieceCanReach(type, sf, sr, df, dr, map) {
-    const dx = df - sf, dy = dr - sr;
-    const adx = Math.abs(dx), ady = Math.abs(dy);
-    const sign = Math.sign;
-    const pathClear = () => {
-      const steps = Math.max(adx, ady);
-      const sx = sign(dx), sy = sign(dy);
-      for (let i = 1; i < steps; i++) {
-        const sq = String.fromCharCode(97 + sf + sx * i) + (sr + sy * i);
-        if (map[sq]) return false;
-      }
-      return true;
-    };
-    if (type === 'R') return (dx === 0 || dy === 0) && pathClear();
-    if (type === 'B') return adx === ady && pathClear();
-    if (type === 'Q') return (dx === 0 || dy === 0 || adx === ady) && pathClear();
-    if (type === 'N') return (adx === 2 && ady === 1) || (adx === 1 && ady === 2);
-    if (type === 'K') return adx <= 1 && ady <= 1;
-    return false;
-  }
-
-  function canPieceReach(pieceChar, fromSq, toSq, map) {
-    if (fromSq === toSq) return false;
-    const ff = fromSq.charCodeAt(0) - 97, fr = parseInt(fromSq[1], 10);
-    const tf = toSq.charCodeAt(0) - 97, tr = parseInt(toSq[1], 10);
-    const dx = tf - ff, dy = tr - fr;
-    const adx = Math.abs(dx), ady = Math.abs(dy);
-    const type = pieceChar.toLowerCase();
-
-    if (type === 'p') {
-      const dir = pieceChar === 'P' ? 1 : -1;
-      return dy === dir && adx === 1;
-    }
-    if (type === 'n') return (adx === 2 && ady === 1) || (adx === 1 && ady === 2);
-    if (type === 'k') return adx <= 1 && ady <= 1;
-    if (type === 'r' && !(dx === 0 || dy === 0)) return false;
-    if (type === 'b' && adx !== ady) return false;
-    if (type === 'q' && !(dx === 0 || dy === 0 || adx === ady)) return false;
-
-    const steps = Math.max(adx, ady);
-    const sx = Math.sign(dx), sy = Math.sign(dy);
-    for (let i = 1; i < steps; i++) {
-      const sq = String.fromCharCode(97 + ff + sx * i) + (fr + sy * i);
-      if (map[sq]) return false;
-    }
-    return true;
-  }
-
-  function getPieceTypeFromMoveEl(el) {
-    if (!el) return null;
-    const html = (el.innerHTML || '').toLowerCase();
-    const cls = (el.className && el.className.toString) ? el.className.toString().toLowerCase() : '';
-    const combined = html + ' ' + cls;
-
-    if (combined.includes('knight') || /\bpiece-n\b/.test(combined) || /\bn\.png\b/.test(combined)) return 'N';
-    if (combined.includes('bishop') || /\bpiece-b\b/.test(combined) || /\bb\.png\b/.test(combined)) return 'B';
-    if (combined.includes('rook') || /\bpiece-r\b/.test(combined) || /\br\.png\b/.test(combined)) return 'R';
-    if (combined.includes('queen') || /\bpiece-q\b/.test(combined) || /\bq\.png\b/.test(combined)) return 'Q';
-    if (combined.includes('king') || /\bpiece-k\b/.test(combined) || /\bk\.png\b/.test(combined)) return 'K';
-
-    const txt = el.textContent || '';
-    const fig = { '♘': 'N', '♞': 'N', '♗': 'B', '♝': 'B', '♖': 'R', '♜': 'R', '♕': 'Q', '♛': 'Q', '♔': 'K', '♚': 'K' };
-    for (const ch of txt) if (fig[ch]) return fig[ch];
-    return null;
-  }
-
-  function applyMoveToFen(fen, fromSq, toSq, promo) {
-    const [board, turn, castle] = fen.split(' ');
-    const map = fenBoardToMap(fen);
-    const piece = map[fromSq];
-    if (!piece) return null;
-    const isWhite = piece === piece.toUpperCase() && piece.toLowerCase() !== piece.toUpperCase();
-    let newCastle = castle;
-    let newEp = '-';
-
-    if ((piece === 'K' || piece === 'k') && Math.abs(toSq.charCodeAt(0) - fromSq.charCodeAt(0)) === 2) {
-      const rank = fromSq[1];
-      if (toSq[0] === 'g') {
-        map['f' + rank] = map['h' + rank];
-        delete map['h' + rank];
-      } else if (toSq[0] === 'c') {
-        map['d' + rank] = map['a' + rank];
-        delete map['a' + rank];
-      }
-      map[toSq] = piece;
-      delete map[fromSq];
-      newCastle = newCastle.replace(isWhite ? /[KQ]/g : /[kq]/g, '') || '-';
-      return `${mapToFenBoard(map)} ${isWhite ? 'b' : 'w'} ${newCastle} - 0 1`;
-    }
-
-    if ((piece === 'P' || piece === 'p') && fromSq[0] !== toSq[0] && !map[toSq]) {
-      const capSq = toSq[0] + fromSq[1];
-      delete map[capSq];
-    }
-    if (piece === 'K') newCastle = newCastle.replace(/[KQ]/g, '') || '-';
-    if (piece === 'k') newCastle = newCastle.replace(/[kq]/g, '') || '-';
-    if (piece === 'R' && fromSq === 'a1') newCastle = newCastle.replace('Q', '') || '-';
-    if (piece === 'R' && fromSq === 'h1') newCastle = newCastle.replace('K', '') || '-';
-    if (piece === 'r' && fromSq === 'a8') newCastle = newCastle.replace('q', '') || '-';
-    if (piece === 'r' && fromSq === 'h8') newCastle = newCastle.replace('k', '') || '-';
-    if (toSq === 'a1') newCastle = newCastle.replace('Q', '') || '-';
-    if (toSq === 'h1') newCastle = newCastle.replace('K', '') || '-';
-    if (toSq === 'a8') newCastle = newCastle.replace('q', '') || '-';
-    if (toSq === 'h8') newCastle = newCastle.replace('k', '') || '-';
-
-    if ((piece === 'P' || piece === 'p') && Math.abs(parseInt(toSq[1], 10) - parseInt(fromSq[1], 10)) === 2) {
-      const midRank = (parseInt(fromSq[1], 10) + parseInt(toSq[1], 10)) / 2;
-      newEp = fromSq[0] + midRank;
-    }
-
-    delete map[fromSq];
-    map[toSq] = promo ? (isWhite ? promo.toUpperCase() : promo.toLowerCase()) : piece;
-
-    return `${mapToFenBoard(map)} ${isWhite ? 'b' : 'w'} ${newCastle} ${newEp} 0 1`;
-  }
-
-  function findMoveFromDiff(prevMap, newMap) {
-    const changed = [];
-    const all = new Set([...Object.keys(prevMap), ...Object.keys(newMap)]);
-    for (const sq of all) {
-      const p = prevMap[sq] || null;
-      const n = newMap[sq] || null;
-      if (p !== n) changed.push({ sq, prev: p, next: n });
-    }
-    if (!changed.length) return null;
-
-    const kingTo = changed.find(c => c.next === 'K' || c.next === 'k');
-    if (kingTo && changed.length === 4) {
-      const kingFrom = changed.find(c => (c.prev === 'K' || c.prev === 'k') && !c.next);
-      if (kingFrom) {
-        return { fromSq: kingFrom.sq, toSq: kingTo.sq, piece: kingTo.next, promo: null };
-      }
-    }
-
-    const toObj = changed.find(c => c.next && (c.prev === null || c.prev !== c.next));
-    if (!toObj) return null;
-    let moverPiece = toObj.next;
-    let promo = null;
-    let fromSq = null;
-
-    if ((toObj.sq[1] === '8' || toObj.sq[1] === '1') && 'QRBNqrbn'.includes(moverPiece)) {
-      const pawnFrom = changed.find(c => !c.next && (c.prev === 'P' || c.prev === 'p'));
-      if (pawnFrom) {
-        fromSq = pawnFrom.sq;
-        promo = moverPiece.toUpperCase();
-        moverPiece = moverPiece === moverPiece.toUpperCase() ? 'P' : 'p';
-      }
-    }
-
-    if (!fromSq) {
-      const fromCands = changed.filter(c => !c.next && c.prev && c.prev.toLowerCase() === moverPiece.toLowerCase());
-      if (fromCands.length === 1) {
-        fromSq = fromCands[0].sq;
-      } else if (fromCands.length > 1) {
-        const isPawn = moverPiece === 'P' || moverPiece === 'p';
-        const valid = fromCands.find(c => {
-          const sf = c.sq.charCodeAt(0), df = toObj.sq.charCodeAt(0);
-          const sr = parseInt(c.sq[1], 10), dr = parseInt(toObj.sq[1], 10);
-          if (isPawn) {
-            const dir = moverPiece === 'P' ? 1 : -1;
-            if (sf === df && (dr - sr === dir || dr - sr === 2 * dir)) return true;
-            if (Math.abs(sf - df) === 1 && dr - sr === dir) return true;
-          }
-          return false;
-        });
-        fromSq = valid ? valid.sq : fromCands[0].sq;
-      }
-    }
-    if (!fromSq) return null;
-    return { fromSq, toSq: toObj.sq, piece: moverPiece, promo };
-  }
-
-  function resolveFallback(fenBefore, raw, el) {
-    const [, turn] = fenBefore.split(' ');
-    const mover = turn;
-    const map = fenBoardToMap(fenBefore);
-    const clean = raw.replace(/[+#!?]/g, '').trim();
-    const suffix = /[+#]$/.test(raw) ? raw[raw.length - 1] : '';
-
-    if (/^(O-O-O|0-0-0)/.test(clean)) {
-      return { fromSq: mover === 'w' ? 'e1' : 'e8', toSq: mover === 'w' ? 'c1' : 'c8', piece: mover === 'w' ? 'K' : 'k', promo: null, san: 'O-O-O' + suffix };
-    }
-    if (/^(O-O|0-0)/.test(clean)) {
-      return { fromSq: mover === 'w' ? 'e1' : 'e8', toSq: mover === 'w' ? 'g1' : 'g8', piece: mover === 'w' ? 'K' : 'k', promo: null, san: 'O-O' + suffix };
-    }
-
-    const destMatch = clean.match(/([a-h][1-8])$/);
-    if (!destMatch) return null;
-    const toSq = destMatch[1];
-    const promoMatch = clean.match(/=([QRBN])/i);
-    const promo = promoMatch ? promoMatch[1].toUpperCase() : null;
-
-    let elPiece = getPieceTypeFromMoveEl(el);
-    let hasPieceIcon = false;
-    if (el) {
-      if (el.querySelector && el.querySelector('img, svg, wc-piece, [class*="piece"], [class*="figurine"], [class*="icon"], [data-piece], [data-figurine]')) {
-        hasPieceIcon = true;
-      }
-      if (/[♔♕♖♗♘♙♚♛♜♝♞♟]/.test(raw)) hasPieceIcon = true;
-    }
-    const rawPieceMatch = raw.match(/^[KQRBN]/);
-    if (rawPieceMatch) elPiece = rawPieceMatch[0];
-
-    const isWhite = mover === 'w';
-    const dir = isWhite ? 1 : -1;
-    const pawnCands = [];
-    const pieceCands = [];
-
-    {
-      const pawn = isWhite ? 'P' : 'p';
-      const destRank = parseInt(toSq[1], 10);
-      const destFile = toSq[0];
-      const hasX = clean.includes('x');
-      const fromFileMatch = clean.match(/^([a-h])x/);
-      if (hasX || (fromFileMatch && fromFileMatch[1] !== destFile)) {
-        const fromFile = fromFileMatch ? fromFileMatch[1] : (clean[0] !== destFile ? clean[0] : null);
-        const sr = destRank - dir;
-        if (fromFile && sr >= 1 && sr <= 8) {
-          const fromSq = fromFile + sr;
-          if (map[fromSq] === pawn) pawnCands.push({ fromSq, toSq, piece: pawn, promo });
-        }
-      } else {
-        const sr = destRank - dir;
-        if (sr >= 1 && sr <= 8) {
-          const fromSq = destFile + sr;
-          if (map[fromSq] === pawn) pawnCands.push({ fromSq, toSq, piece: pawn, promo });
-          else {
-            const sr2 = destRank - 2 * dir;
-            if (sr2 >= 1 && sr2 <= 8) {
-              const fromSq2 = destFile + sr2;
-              if (map[fromSq2] === pawn) pawnCands.push({ fromSq: fromSq2, toSq, piece: pawn, promo });
-            }
-          }
-        }
-      }
-    }
-
-    {
-      const targetTypes = elPiece && 'NBRQK'.includes(elPiece) ? [elPiece] : ['N', 'B', 'R', 'Q', 'K'];
-      for (const t of targetTypes) {
-        const target = isWhite ? t : t.toLowerCase();
-        for (const [sq, p] of Object.entries(map)) {
-          if (p !== target) continue;
-          const sf = sq.charCodeAt(0) - 97;
-          const sr = parseInt(sq[1], 10);
-          const df = toSq.charCodeAt(0) - 97;
-          const dr = parseInt(toSq[1], 10);
-          if (sq === toSq) continue;
-          if (pieceCanReach(t, sf, sr, df, dr, map)) {
-            pieceCands.push({ fromSq: sq, toSq, piece: p, promo: null });
-          }
-        }
-      }
-    }
-
-    const isCapture = clean.includes('x') || (map[toSq] && map[toSq].toLowerCase() !== mover);
-    const filterCands = (cands) => {
-      if (!cands.length) return cands;
-      let f = cands;
-      if (isCapture) {
-        const cf = f.filter(c => {
-          if (map[c.toSq] && map[c.toSq].toLowerCase() !== mover) return true;
-          if ((c.piece === 'P' || c.piece === 'p') && c.fromSq[0] !== c.toSq[0]) return true;
-          return false;
-        });
-        if (cf.length) f = cf;
-      }
-      let disamb = clean.slice(0, clean.length - 2).replace(/x|=/g, '');
-      if (rawPieceMatch) disamb = disamb.slice(1);
-      disamb = disamb.replace(/[♔♕♖♗♘♙♚♛♜♝♞♟]/g, '').trim();
-      if (f.length > 1 && disamb) {
-        const dFile = disamb.match(/[a-h]/);
-        const dRank = disamb.match(/[1-8]/);
-        const df = f.filter(c => {
-          if (dFile && c.fromSq[0] !== dFile[0]) return false;
-          if (dRank && c.fromSq[1] !== dRank[0]) return false;
-          return true;
-        });
-        if (df.length) f = df;
-      }
-      return f;
-    };
-
-    const fPawn = filterCands(pawnCands);
-    const fPiece = filterCands(pieceCands);
-
-    let chosen = null;
-    if (elPiece && 'NBRQK'.includes(elPiece)) chosen = fPiece[0] || fPawn[0];
-    else if (hasPieceIcon) chosen = fPiece[0] || fPawn[0];
-    else chosen = fPawn[0] || fPiece[0];
-    if (!chosen) return null;
-
-    const pieceLetter = chosen.piece.toLowerCase() === 'p' ? '' : chosen.piece.toUpperCase();
-    const fromFilePrefix = chosen.piece.toLowerCase() === 'p' && map[toSq] ? chosen.fromSq[0] : '';
-    const sanPretty = `${pieceLetter}${fromFilePrefix}${isCapture ? 'x' : ''}${toSq}${promo ? '=' + promo : ''}${suffix}`;
-    return { fromSq: chosen.fromSq, toSq: chosen.toSq, piece: chosen.piece, promo: chosen.promo, san: sanPretty };
-  }
-
-  // ---------- Expected Points model (Chess.com Classification V2) ----------
-
-  function cpToWinProbability(cp) {
-    if (cp >= 10000) return 1;
-    if (cp <= -10000) return 0;
-    return 1 / (1 + Math.exp(-0.00368208 * cp));
-  }
-
-  function whiteAdvFromResult(result, sideToMove) {
-    if (!result || result.scoreValue === undefined) return 0;
-    if (result.scoreType === 'mate') {
-      if (result.scoreValue === 0) return 0;
-      return sideToMove === 'w'
-        ? (result.scoreValue > 0 ? 10000 : -10000)
-        : (result.scoreValue > 0 ? -10000 : 10000);
-    }
-    return result.scoreValue * (sideToMove === 'w' ? 1 : -1);
-  }
-
-  function expectedPointsForWhite(result, sideToMove) {
-    if (!result || result.scoreValue === undefined) return 0.5;
-    if (result.scoreType === 'mate') {
-      const m = result.scoreValue;
-      if (m === 0) return 0.5;
-      return sideToMove === 'w' ? (m > 0 ? 1 : 0) : (m > 0 ? 0 : 1);
-    }
-    const cpWhite = result.scoreValue * (sideToMove === 'w' ? 1 : -1);
-    return cpToWinProbability(cpWhite);
-  }
-
-  function classifyExpectedPoints(epLoss) {
-    if (epLoss <= 0.001) return 'best';
-    if (epLoss <= 0.02) return 'excellent';
-    if (epLoss <= 0.05) return 'good';
-    if (epLoss <= 0.10) return 'inaccuracy';
-    if (epLoss <= 0.20) return 'mistake';
-    return 'blunder';
-  }
-
-  function pieceValue(piece) {
-    switch ((piece || '').toLowerCase()) {
-      case 'p': return 1;
-      case 'n': case 'b': return 3;
-      case 'r': return 5;
-      case 'q': return 9;
-      default: return 0;
-    }
-  }
-
-  function isSacrifice(fenBefore, fenAfter, fromSq, toSq, moverIsWhite) {
-    const prevMap = fenBoardToMap(fenBefore);
-    const nextMap = fenBoardToMap(fenAfter);
-    const moved = prevMap[fromSq];
-    if (!moved) return false;
-    if (pieceValue(moved) < 3) return false;
-
-    for (const [sq, p] of Object.entries(nextMap)) {
-      if (!p) continue;
-      const isEnemy = moverIsWhite ? (p === p.toLowerCase()) : (p === p.toUpperCase());
-      if (!isEnemy) continue;
-      if (canPieceReach(p, sq, toSq, nextMap)) return true;
-    }
-    return false;
-  }
-
-  function movedPieceCreatesThreat(fenAfter, toSq) {
-    const map = fenBoardToMap(fenAfter);
-    const piece = map[toSq];
-    if (!piece) return false;
-    const moverIsWhite = piece === piece.toUpperCase();
-    for (const [sq, p] of Object.entries(map)) {
-      if (!p) continue;
-      const isEnemy = moverIsWhite ? (p === p.toLowerCase()) : (p === p.toUpperCase());
-      if (!isEnemy) continue;
-      if (p.toLowerCase() === 'q' || p.toLowerCase() === 'k') {
-        if (canPieceReach(piece, toSq, sq, map)) return true;
+  function boardIsFlipped(board) {
+    let element = board;
+    for (let depth = 0; element && depth < 3; depth++, element = element.parentElement) {
+      const classes = typeof element.className === 'string' ? element.className : '';
+      if (/\b(flipped|orientation-black)\b/.test(classes)) return true;
+      if (element.getAttribute) {
+        if (element.getAttribute('data-flipped') === 'true') return true;
+        if (element.getAttribute('data-orientation') === 'black') return true;
+        if (element.getAttribute('flip') === 'true') return true;
       }
     }
     return false;
   }
 
-  // ---------- Badge lifecycle ----------
+  // ---------- Rendering ----------
 
-  function removeBadgesOnSquare(sq) {
-    if (!sq) return;
-    const remaining = [];
-    for (const badge of state.badges) {
-      if (badge.dataset.sq === sq) {
-        if (badge.parentNode) badge.parentNode.removeChild(badge);
-      } else {
-        remaining.push(badge);
-      }
-    }
-    state.badges = remaining;
+  const GRADE_COLORS = {
+    best: '#81b64c', excellent: '#96bc4b', good: '#95b776',
+    inaccuracy: '#f7c631', mistake: '#e58f2a', blunder: '#ca3431',
+    miss: '#ff7769'
+  };
+
+  const GRADE_BADGES = {
+    best: { symbol: '★', background: '#81b64c' },
+    excellent: { symbol: '✓', background: '#96bc4b' },
+    good: { symbol: '✓', background: '#95b776' },
+    inaccuracy: { symbol: '?!', background: '#f7c631' },
+    mistake: { symbol: '?', background: '#e58f2a' },
+    blunder: { symbol: '??', background: '#ca3431' },
+    miss: { symbol: '✕', background: '#ff7769' }
+  };
+
+  function setStatus(message, isError = false) {
+    const status = document.getElementById('clr-status');
+    if (!status) return;
+    status.textContent = message;
+    status.dataset.error = isError ? 'true' : 'false';
   }
 
-  function removeBadge(badge) {
-    if (badge && badge.parentNode) badge.parentNode.removeChild(badge);
-    const idx = state.badges.indexOf(badge);
-    if (idx !== -1) state.badges.splice(idx, 1);
-  }
-
-  // ---------- Render ----------
-
-  function gradeColor(grade) {
-    const map = {
-      brilliant: '#1baca6', great: '#5b9bd5', best: '#81b64c',
-      excellent: '#96bc4b', good: '#95b776', book: '#a88865',
-      tricky: '#8b7bd8', inaccuracy: '#f7c631', mistake: '#e58f2a',
-      miss: '#ff7769', blunder: '#ca3431'
-    };
-    return map[grade] || '#888';
-  }
-
-  function renderEvalBar(whiteAdv) {
+  function renderEvalBar(analysis) {
+    const wrap = document.getElementById('clr-eval-bar-wrap');
     const fill = document.getElementById('clr-eval-fill');
     const text = document.getElementById('clr-eval-text');
-    if (!fill || !text) return;
-    const clamped = Math.max(-1000, Math.min(1000, whiteAdv));
-    const pct = 50 + (clamped / 1000) * 50;
-    fill.style.width = pct + '%';
-    fill.style.marginLeft = '0';
-    fill.style.background = '#e8e8e8';
-    text.textContent = (whiteAdv >= 0 ? '+' : '') + (clamped / 100).toFixed(2);
+    const bar = document.getElementById('clr-eval-bar');
+    if (!wrap || !fill || !text || !bar) return;
+
+    wrap.hidden = !CFG.showBar;
+    const percent = Core.evaluationBarPercent(analysis);
+    fill.style.width = `${percent}%`;
+    text.textContent = Core.formatEvaluation(analysis);
+    const expected = analysis ? (analysis.whiteExpectedPoints * 100).toFixed(1) : '—';
+    const depth = analysis && analysis.depth !== null ? ` · depth ${analysis.depth}` : '';
+    bar.title = `White expected score: ${expected}%${depth}`;
+    bar.setAttribute('aria-label', bar.title);
   }
 
   function renderMoveList() {
     const list = document.getElementById('clr-move-list');
     if (!list) return;
-    list.innerHTML = state.moves.map((m, i) =>
-      `<div class="clr-move-row"><span class="clr-move-san">${i + 1}. ${m.san}</span><span class="clr-grade" style="color:${gradeColor(m.grade)}">${m.grade.toUpperCase()}</span></div>`
-    ).join('');
+    const fragment = document.createDocumentFragment();
+
+    for (const move of state.moves) {
+      const row = document.createElement('div');
+      row.className = 'clr-move-row';
+
+      const san = document.createElement('span');
+      san.className = 'clr-move-san';
+      san.textContent = `${move.number}${move.color === 'w' ? '.' : '…'} ${move.san}`;
+      san.title = move.bestMove ? `Engine best: ${move.bestMove}` : 'No engine best move';
+
+      const grade = document.createElement('span');
+      grade.className = `clr-grade clr-grade-${move.grade}`;
+      grade.textContent = move.grade.toUpperCase();
+      grade.style.color = GRADE_COLORS[move.grade] || '#aaa';
+      grade.hidden = !CFG.showGrades;
+      grade.title = `${(move.epLoss * 100).toFixed(1)} expected-score percentage points lost`;
+
+      row.append(san, grade);
+      fragment.appendChild(row);
+    }
+
+    list.replaceChildren(fragment);
     list.scrollTop = list.scrollHeight;
   }
 
-  function computeAccuracy(epLosses) {
-    if (!epLosses.length) return 0;
-    const avg = epLosses.reduce((a, b) => a + b, 0) / epLosses.length;
-    return Math.max(0, Math.min(100, 100 * Math.exp(-avg * 4)));
-  }
-
   function renderAccuracy() {
-    const el = document.getElementById('clr-accuracy');
-    if (!el) return;
-    const w = computeAccuracy(state.accuracies.white);
-    const b = computeAccuracy(state.accuracies.black);
-    el.innerHTML = `<span>White ${w.toFixed(1)}%</span><span>Black ${b.toFixed(1)}%</span>`;
+    const white = document.getElementById('clr-accuracy-white');
+    const black = document.getElementById('clr-accuracy-black');
+    if (!white || !black) return;
+    const whiteAccuracy = Core.computeAccuracy(state.accuracies.white);
+    const blackAccuracy = Core.computeAccuracy(state.accuracies.black);
+    white.textContent = `White ${whiteAccuracy === null ? '—' : `${whiteAccuracy.toFixed(1)}%`}`;
+    black.textContent = `Black ${blackAccuracy === null ? '—' : `${blackAccuracy.toFixed(1)}%`}`;
   }
 
-  function placeGradeBadge(toSq, grade) {
-    if (!CFG.showGrades || !toSq) return;
-    let file = toSq.charCodeAt(0) - 97;
-    let rank = 8 - parseInt(toSq[1], 10);
+  function renderAll() {
+    renderEvalBar(state.lastAnalysis);
+    renderMoveList();
+    renderAccuracy();
+  }
 
+  function clearBadges() {
+    for (const badge of state.badges) badge.remove();
+    state.badges = [];
+    if (state.badgeFrame !== null) cancelAnimationFrame(state.badgeFrame);
+    state.badgeFrame = null;
+  }
+
+  function positionBadge(badge) {
     const board = getBoardElement();
-    if (!board) return;
-
+    if (!board) {
+      badge.hidden = true;
+      return;
+    }
     const rect = board.getBoundingClientRect();
-    const flipped = board.classList.contains('flipped');
-    if (flipped) { file = 7 - file; rank = 7 - rank; }
+    const square = badge.dataset.sq;
+    if (!square || rect.width < 100 || rect.height < 100) {
+      badge.hidden = true;
+      return;
+    }
 
-    const sqSize = rect.width / 8;
-    const x = rect.left + file * sqSize;
-    const y = rect.top + rank * sqSize;
+    let file = square.charCodeAt(0) - 97;
+    let rank = 8 - Number(square[1]);
+    if (boardIsFlipped(board)) {
+      file = 7 - file;
+      rank = 7 - rank;
+    }
 
-    const meta = {
-      brilliant:  { sym: '!!', bg: '#1baca6' },
-      great:      { sym: '!',  bg: '#5b9bd5' },
-      best:       { sym: '★',  bg: '#81b64c' },
-      excellent:  { sym: '✓',  bg: '#96bc4b' },
-      good:       { sym: '✓',  bg: '#95b776' },
-      book:       { sym: '📖', bg: '#a88865' },
-      tricky:     { sym: '!?', bg: '#8b7bd8' },
-      inaccuracy: { sym: '?!', bg: '#f7c631' },
-      mistake:    { sym: '?',  bg: '#e58f2a' },
-      miss:       { sym: '✕',  bg: '#ff7769' },
-      blunder:    { sym: '??', bg: '#ca3431' }
-    };
-    const info = meta[grade] || { sym: '?', bg: '#888' };
+    const squareWidth = rect.width / 8;
+    const squareHeight = rect.height / 8;
+    const size = Math.max(18, Math.min(squareWidth, squareHeight) * 0.34);
+    badge.hidden = false;
+    badge.style.left = `${rect.left + file * squareWidth + squareWidth * 0.04}px`;
+    badge.style.top = `${rect.top + rank * squareHeight + squareHeight * 0.04}px`;
+    badge.style.width = `${size}px`;
+    badge.style.height = `${size}px`;
+    badge.style.fontSize = `${Math.max(10, size * 0.55)}px`;
+    badge.style.lineHeight = `${size}px`;
+    badge.style.borderRadius = `${size / 2}px`;
+  }
+
+  function scheduleBadgePosition() {
+    if (state.badgeFrame !== null || !state.badges.length) return;
+    state.badgeFrame = requestAnimationFrame(() => {
+      state.badgeFrame = null;
+      for (const badge of state.badges) positionBadge(badge);
+    });
+  }
+
+  function placeGradeBadge(square, grade) {
+    clearBadges();
+    if (!CFG.showGrades || !square) return;
+    const info = GRADE_BADGES[grade];
+    const board = getBoardElement();
+    if (!info || !board) return;
 
     const badge = document.createElement('div');
     badge.className = 'clr-badge';
-    badge.dataset.sq = toSq;
-    badge.textContent = info.sym;
+    badge.dataset.sq = square;
+    badge.textContent = info.symbol;
+    badge.title = grade;
     Object.assign(badge.style, {
       position: 'fixed',
-      left: (x + sqSize * 0.04) + 'px',
-      top: (y + sqSize * 0.04) + 'px',
-      minWidth: (sqSize * 0.34) + 'px',
-      height: (sqSize * 0.34) + 'px',
-      padding: '0 3px',
-      borderRadius: (sqSize * 0.17) + 'px',
-      background: info.bg,
+      boxSizing: 'border-box',
+      padding: '0',
+      background: info.background,
       color: '#fff',
       fontWeight: '900',
-      fontSize: (sqSize * 0.2) + 'px',
-      lineHeight: (sqSize * 0.34) + 'px',
       textAlign: 'center',
       pointerEvents: 'none',
       zIndex: '99998',
@@ -734,172 +350,7 @@
     });
     document.body.appendChild(badge);
     state.badges.push(badge);
-
-    setTimeout(() => {
-      if (badge.parentNode) removeBadge(badge);
-    }, 15000);
-  }
-
-  // ---------- Grading loop ----------
-
-  async function gradeMove(raw, el, isLatest) {
-    const fenBefore = state.lastFen;
-    const [, turn] = fenBefore.split(' ');
-    const mover = turn;
-    const moverIsWhite = mover === 'w';
-
-    let resolved = null;
-
-    if (isLatest) {
-      const domMap = getBoardMapFromDom();
-      if (domMap) {
-        const prevMap = fenBoardToMap(fenBefore);
-        const diff = findMoveFromDiff(prevMap, domMap);
-        if (diff) {
-          const candFen = applyMoveToFen(fenBefore, diff.fromSq, diff.toSq, diff.promo);
-          if (candFen) {
-            const candBoard = candFen.split(' ')[0];
-            const domBoard = mapToFenBoard(domMap);
-            if (candBoard === domBoard) {
-              resolved = {
-                fromSq: diff.fromSq,
-                toSq: diff.toSq,
-                piece: diff.piece,
-                promo: diff.promo,
-                fen: candFen
-              };
-            }
-          }
-        }
-      }
-    }
-
-    if (!resolved) {
-      const fb = resolveFallback(fenBefore, raw, el);
-      if (!fb) {
-        console.warn('[CLR] could not resolve move:', raw);
-        state.processedCount++;
-        return;
-      }
-      const fenAfter = applyMoveToFen(fenBefore, fb.fromSq, fb.toSq, fb.promo);
-      if (!fenAfter) {
-        console.warn('[CLR] applyMoveToFen failed:', raw, fb);
-        state.processedCount++;
-        return;
-      }
-      resolved = { ...fb, fen: fenAfter };
-    }
-
-    const mapBefore = fenBoardToMap(fenBefore);
-    const piece = mapBefore[resolved.fromSq];
-    const isPawn = piece === 'P' || piece === 'p';
-    const pieceLetter = isPawn ? '' : piece.toUpperCase();
-    const isCapture = !!mapBefore[resolved.toSq] || (isPawn && resolved.fromSq[0] !== resolved.toSq[0]);
-    const suffix = /[+#]$/.test(raw) ? raw[raw.length - 1] : '';
-    let pretty;
-    if (piece === 'K' && resolved.fromSq === 'e1' && resolved.toSq === 'g1') pretty = 'O-O' + suffix;
-    else if (piece === 'K' && resolved.fromSq === 'e1' && resolved.toSq === 'c1') pretty = 'O-O-O' + suffix;
-    else if (piece === 'k' && resolved.fromSq === 'e8' && resolved.toSq === 'g8') pretty = 'O-O' + suffix;
-    else if (piece === 'k' && resolved.fromSq === 'e8' && resolved.toSq === 'c8') pretty = 'O-O-O' + suffix;
-    else {
-      const fromFilePrefix = isPawn && isCapture ? resolved.fromSq[0] : '';
-      pretty = `${pieceLetter}${fromFilePrefix}${isCapture ? 'x' : ''}${resolved.toSq}${resolved.promo ? '=' + resolved.promo : ''}${suffix}`;
-    }
-
-    const fenAfter = resolved.fen;
-    const sideAfter = fenAfter.split(' ')[1];
-
-    const resultAfter = await ENGINE.evaluate(fenAfter);
-    const whiteAdvAfter = whiteAdvFromResult(resultAfter, sideAfter);
-
-    const epBefore = cpToWinProbability(state.lastWhiteAdv);
-    const epAfter = expectedPointsForWhite(resultAfter, sideAfter);
-    const epLoss = moverIsWhite
-      ? Math.max(0, epBefore - epAfter)
-      : Math.max(0, epAfter - epBefore);
-
-    let grade = classifyExpectedPoints(epLoss);
-
-    const playedUci = (resolved.fromSq + resolved.toSq + (resolved.promo ? resolved.promo.toLowerCase() : '')).toLowerCase();
-    const engineBest = (resultAfter.best || '').toLowerCase();
-    if (engineBest && playedUci === engineBest) grade = 'best';
-
-    if (grade !== 'brilliant') {
-      const losingToEqualOrWin = moverIsWhite
-        ? (epBefore < 0.30 && epAfter >= 0.45)
-        : (epBefore > 0.70 && epAfter <= 0.55);
-      const equalToWin = moverIsWhite
-        ? (epBefore >= 0.30 && epBefore <= 0.55 && epAfter > 0.65)
-        : (epBefore <= 0.70 && epBefore >= 0.45 && epAfter < 0.35);
-
-      if (grade === 'best' && (losingToEqualOrWin || equalToWin)) grade = 'great';
-    }
-
-    if (grade === 'best' || grade === 'excellent' || grade === 'great') {
-      const sac = isSacrifice(fenBefore, fenAfter, resolved.fromSq, resolved.toSq, moverIsWhite);
-      const notAlreadyWinning = moverIsWhite ? epBefore < 0.85 : epBefore > 0.15;
-      const notBadAfter = moverIsWhite ? epAfter >= 0.45 : epAfter <= 0.55;
-      if (sac && notAlreadyWinning && notBadAfter) grade = 'brilliant';
-    }
-
-    if (state.lastOpponentEpLoss >= 0.12 &&
-        grade !== 'best' && grade !== 'great' && grade !== 'brilliant') {
-      const moverStillNotWinning = moverIsWhite ? epAfter < 0.55 : epAfter > 0.45;
-      const hadChance = moverIsWhite ? epBefore < 0.60 : epBefore > 0.40;
-      if (moverStillNotWinning && hadChance) grade = 'miss';
-    }
-
-    if (grade === 'good' || grade === 'inaccuracy') {
-      const check = /[+#]/.test(raw);
-      const threat = movedPieceCreatesThreat(fenAfter, resolved.toSq);
-      if ((check || threat) && epLoss >= 0.02 && epLoss <= 0.15) grade = 'tricky';
-    }
-
-    if (state.processedCount < 10 && epLoss <= 0.025 &&
-        grade !== 'brilliant' && grade !== 'great' && grade !== 'tricky') {
-      grade = 'book';
-    }
-
-    removeBadgesOnSquare(resolved.fromSq);
-
-    state.moves.push({ san: pretty, grade, cp: whiteAdvAfter });
-    state.accuracies[moverIsWhite ? 'white' : 'black'].push(epLoss);
-    state.lastFen = fenAfter;
-    state.lastWhiteAdv = whiteAdvAfter;
-    state.lastOpponentEpLoss = epLoss;
-    state.processedCount++;
-
-    console.log('[CLR] graded', pretty, 'epLoss', epLoss.toFixed(4), 'grade', grade, 'eval', whiteAdvAfter);
-
-    renderEvalBar(whiteAdvAfter);
-    renderMoveList();
-    renderAccuracy();
-    placeGradeBadge(resolved.toSq, grade);
-
-    const status = document.getElementById('clr-status');
-    if (status) status.textContent = `${pretty} → ${grade} (${(epLoss * 100).toFixed(1)}%)`;
-  }
-
-  function tick() {
-    if (!SITE || state.busy || !state.engineReady) return;
-    const entries = getMoveElements();
-    if (entries.length <= state.processedCount) return;
-
-    state.busy = true;
-    (async () => {
-      try {
-        while (state.processedCount < entries.length) {
-          const idx = state.processedCount;
-          const entry = entries[idx];
-          const isLatest = idx === entries.length - 1;
-          await gradeMove(entry.raw, entry.el, isLatest);
-        }
-      } catch (e) {
-        console.warn('[CLR] queue error', e);
-      } finally {
-        state.busy = false;
-      }
-    })();
+    positionBadge(badge);
   }
 
   function mountOverlay() {
@@ -909,40 +360,274 @@
     root.innerHTML = `
       <div id="clr-panel">
         <div id="clr-eval-bar-wrap">
-          <div id="clr-eval-bar"><div id="clr-eval-fill"></div></div>
-          <span id="clr-eval-text">0.00</span>
+          <div id="clr-eval-bar" role="img" aria-label="Position evaluation">
+            <div id="clr-eval-fill"></div>
+          </div>
+          <span id="clr-eval-text">—</span>
         </div>
-        <div id="clr-accuracy"><span>White —</span><span>Black —</span></div>
-        <div id="clr-move-list"></div>
-        <div id="clr-status">waiting for moves…</div>
+        <div id="clr-accuracy">
+          <span id="clr-accuracy-white">White —</span>
+          <span id="clr-accuracy-black">Black —</span>
+        </div>
+        <div id="clr-move-list" aria-label="Analysed moves"></div>
+        <div id="clr-status" role="status" aria-live="polite">waiting for moves…</div>
+        <button id="clr-retry" type="button" hidden>Retry review</button>
       </div>`;
     document.body.appendChild(root);
+    document.getElementById('clr-retry').addEventListener('click', () => {
+      state.failed = false;
+      state.analysisCache.clear();
+      startEngine();
+    });
+  }
+
+  // ---------- Analysis session ----------
+
+  function analyzePosition(fen, threefold = false) {
+    const terminal = Core.terminalAnalysis(fen, { threefold });
+    if (terminal) return Promise.resolve(terminal);
+
+    const depth = CFG.depth;
+    const key = `${depth}|${fen}`;
+    if (state.analysisCache.has(key)) return state.analysisCache.get(key);
+
+    const promise = ENGINE.evaluate(fen, { depth }).then(result =>
+      Core.normalizeAnalysis(result, fen.split(' ')[1])
+    );
+    state.analysisCache.set(key, promise);
+    promise.catch(() => {
+      if (state.analysisCache.get(key) === promise) state.analysisCache.delete(key);
+    });
+
+    if (state.analysisCache.size > 160) {
+      const oldest = state.analysisCache.keys().next().value;
+      if (oldest !== key) state.analysisCache.delete(oldest);
+    }
+    return promise;
+  }
+
+  function isCurrentRun(generation, index, fen) {
+    return generation === state.generation && !state.failed &&
+      state.processedCount === index && state.currentFen === fen;
+  }
+
+  function playEntry(fen, entry) {
+    let lastError = null;
+    for (const san of [entry.raw, ...(entry.alternatives || [])]) {
+      try {
+        return Core.playSan(fen, san);
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError || new Error(`Unrecognized move: ${entry.raw}`);
+  }
+
+  async function gradeMove(entry, index, generation) {
+    const fenBefore = state.currentFen;
+    const mover = fenBefore.split(' ')[1];
+    const played = playEntry(fenBefore, entry);
+    const beforeKey = Core.positionKey(fenBefore);
+    const beforeThreefold = (state.positionCounts.get(beforeKey) || 0) >= 3;
+
+    const before = await analyzePosition(fenBefore, beforeThreefold);
+    if (!isCurrentRun(generation, index, fenBefore)) return false;
+
+    const afterKey = Core.positionKey(played.fen);
+    const afterThreefold = (state.positionCounts.get(afterKey) || 0) + 1 >= 3;
+    const after = await analyzePosition(played.fen, afterThreefold);
+    if (!isCurrentRun(generation, index, fenBefore)) return false;
+
+    const review = Core.classifyMove({
+      before,
+      after,
+      mover,
+      playedUci: played.move.uci
+    });
+    const fields = fenBefore.split(' ');
+    const number = Number(fields[5]) || Math.floor(index / 2) + 1;
+    const color = mover === 'w' ? 'white' : 'black';
+
+    state.moves.push({
+      number,
+      color: mover,
+      san: played.move.san,
+      grade: review.grade,
+      epLoss: review.loss,
+      bestMove: review.bestMove,
+      cp: after.cp,
+      depth: after.depth,
+      fen: played.fen
+    });
+    state.accuracies[color].push(review.loss);
+    state.positionCounts.set(afterKey, (state.positionCounts.get(afterKey) || 0) + 1);
+    state.currentFen = played.fen;
+    state.processedCount = index + 1;
+    state.lastAnalysis = after;
+
+    renderAll();
+    placeGradeBadge(played.move.to, review.grade);
+    setStatus(`${played.move.san} → ${review.grade} · ${(review.loss * 100).toFixed(1)} pp lost`);
+    return true;
+  }
+
+  function entryKey(entry) {
+    // Check/mate suffixes and annotation glyphs can arrive after the move itself.
+    return Core.cleanSan(entry.key || entry.raw).replace(/[+#]$/, '');
+  }
+
+  function sameKeys(a, b) {
+    return a.length === b.length && a.every((value, index) => value === b[index]);
+  }
+
+  function resetSession(pageKey, entries, keys) {
+    state.generation++;
+    ENGINE.cancel();
+    clearBadges();
+
+    state.pageKey = pageKey;
+    state.entries = entries;
+    state.moveKeys = keys;
+    state.currentFen = Core.START_FEN;
+    state.positionCounts = new Map([[Core.positionKey(Core.START_FEN), 1]]);
+    state.processedCount = 0;
+    state.moves = [];
+    state.accuracies = { white: [], black: [] };
+    state.analysisCache.clear();
+    state.lastAnalysis = null;
+    state.busy = false;
+    state.failed = false;
+
+    renderAll();
+    setStatus(entries.length ? 'waiting for analysis…' : 'waiting for moves…');
+  }
+
+  function syncMoveList() {
+    const entries = getMoveElements();
+    const keys = entries.map(entryKey);
+    const pageKey = location.href;
+    const unchanged = pageKey === state.pageKey && sameKeys(keys, state.moveKeys);
+    const appended = pageKey === state.pageKey && keys.length >= state.moveKeys.length &&
+      state.moveKeys.every((value, index) => value === keys[index]);
+
+    state.entries = entries;
+    if (unchanged) return;
+    if (appended) {
+      state.moveKeys = keys;
+      return;
+    }
+    resetSession(pageKey, entries, keys);
+  }
+
+  async function runQueue(entries, generation) {
+    try {
+      while (state.processedCount < entries.length) {
+        if (generation !== state.generation) return;
+        const index = state.processedCount;
+        setStatus(`Analyzing ${index + 1}/${entries.length} · depth ${CFG.depth}…`);
+        const committed = await gradeMove(entries[index], index, generation);
+        if (!committed) return;
+      }
+    } catch (error) {
+      if (generation !== state.generation || error.name === 'AbortError') return;
+      state.failed = true;
+      console.warn('[CLR] review stopped', error);
+      setStatus(`Review stopped: ${error.message}`, true);
+      document.getElementById('clr-retry').hidden = false;
+    } finally {
+      if (generation === state.generation) state.busy = false;
+    }
+  }
+
+  function tick() {
+    if (!SITE || !state.engineReady) return;
+    syncMoveList();
+    if (state.busy || state.failed || state.processedCount >= state.entries.length) return;
+
+    const entries = state.entries.slice();
+    const generation = state.generation;
+    state.busy = true;
+    runQueue(entries, generation);
+  }
+
+  // ---------- Startup ----------
+
+  function loadSettings() {
+    return new Promise((resolve, reject) => {
+      chrome.storage.local.get({ depth: 12, showBar: true, showGrades: true }, config => {
+        if (chrome.runtime.lastError) {
+          reject(new Error(chrome.runtime.lastError.message));
+          return;
+        }
+        resolve(config);
+      });
+    });
+  }
+
+  function applySettings(config) {
+    CFG.depth = Math.max(8, Math.min(22, Core.normalizeDepth(config.depth, 12)));
+    CFG.showBar = config.showBar !== false;
+    CFG.showGrades = config.showGrades !== false;
+    ENGINE.setDepth(CFG.depth);
+    if (!CFG.showGrades) clearBadges();
+    renderAll();
+  }
+
+  async function startEngine() {
+    if (state.engineStarting) return;
+    if (state.engineReady) {
+      state.failed = false;
+      tick();
+      return;
+    }
+    state.engineStarting = true;
+    const retry = document.getElementById('clr-retry');
+    if (retry) retry.hidden = true;
+    setStatus('Loading local Stockfish…');
+
+    try {
+      applySettings(await loadSettings());
+      await ENGINE.init(CFG.depth);
+      const threefold = (state.positionCounts.get(Core.positionKey(state.currentFen)) || 0) >= 3;
+      const analysis = await analyzePosition(state.currentFen, threefold);
+      state.lastAnalysis = analysis;
+      state.engineReady = true;
+      renderEvalBar(analysis);
+      setStatus(state.entries.length ? 'Engine ready · analyzing…' : 'Engine ready · waiting for moves…');
+      tick();
+    } catch (error) {
+      state.engineReady = false;
+      console.warn('[CLR] engine initialization failed', error);
+      setStatus(`Engine error: ${error.message}`, true);
+      if (retry) retry.hidden = false;
+    } finally {
+      state.engineStarting = false;
+    }
   }
 
   function boot() {
     if (!SITE) return;
     mountOverlay();
-    console.log('[CLR] boot on', SITE);
-
-    chrome.storage.local.get({ depth: 10, showBar: true, showGrades: true }, (cfg) => {
-      Object.assign(CFG, cfg);
-      const fastDepth = Math.min(cfg.depth || 10, 12);
-      ENGINE.setDepth(fastDepth);
-      ENGINE.init(fastDepth).then(async () => {
-        const status = document.getElementById('clr-status');
-        if (status) status.textContent = 'engine warming up…';
-        const res = await ENGINE.evaluate(START_FEN);
-        state.lastWhiteAdv = whiteAdvFromResult(res, 'w');
-        state.engineReady = true;
-        if (status) status.textContent = 'engine ready';
-        console.log('[CLR] engine ready depth', fastDepth);
-        tick();
-      }).catch(e => console.warn('[CLR] init failed', e));
+    renderAll();
+    window.addEventListener('scroll', scheduleBadgePosition, true);
+    window.addEventListener('resize', scheduleBadgePosition);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) tick();
+    });
+    window.addEventListener('pagehide', event => {
+      if (!event.persisted) {
+        state.generation++;
+        ENGINE.terminate();
+      }
     });
 
-    setInterval(tick, 250);
+    setInterval(tick, 500);
+    startEngine();
   }
 
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
-  else boot();
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot, { once: true });
+  } else {
+    boot();
+  }
 })();
