@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "QuietSquare Review",
+  "version": "1.0.0",
+  "description": "On-device Stockfish move grades and an evaluation bar for Chess.com analysis and game-review boards.",
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  },
+  "permissions": [],
+  "host_permissions": ["https://www.chess.com/*"],
+  "content_scripts": [
+    {
+      "matches": ["https://www.chess.com/*"],
+      "js": ["content.js"],
+      "css": ["styles.css"],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["vendor/stockfish.js", "vendor/stockfish.wasm"],
+      "matches": ["https://www.chess.com/*"]
+    }
+  ]
+}
