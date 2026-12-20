@@ -2,11 +2,11 @@
 
 [Download the packaged extension](./quietsquare-review.zip)
 
-A lightweight Chrome Manifest V3 extension that adds a local evaluation bar, an estimated move grade, an engine top move, and a rolling accuracy estimate to Chess.com **analysis and game-review** boards. When you step through a review, the grade badge is placed beside the piece that made the move.
+A lightweight Chrome Manifest V3 extension that adds a local evaluation bar, an estimated move grade, an engine top move, and an accuracy estimate to Chess.com **analysis, game-review, and computer-bot practice** boards. In bot practice the panel updates as moves are played; in reviews, step through the moves to see grades. The grade badge appears beside the piece that made the move.
 
 The extension runs Stockfish locally in a Web Worker. It does not call Chess.com's private APIs, upload positions, or claim to reproduce Chess.com's proprietary grading or accuracy formula. Grades and accuracy are transparent approximations based on a depth-10 Stockfish search and centipawn loss. “Brilliant” is a heuristic (best engine move plus an apparent sound sacrifice), not Chess.com's official classification.
 
-It deliberately does not activate on live or daily game pages.
+It deliberately does not activate on live or daily games against human opponents; bot-practice pages are supported.
 
 ## Install in Chrome
 

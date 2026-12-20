@@ -6,8 +6,9 @@
 
   const path = location.pathname.toLowerCase();
   const isReview = /\/analysis(?:\/|$)|\/game-review(?:\/|$)|\/review(?:\/|$)/.test(path);
+  const isBotPractice = /^\/play\/computer(?:\/|$)/.test(path);
   const isLiveGame = /^\/game\/(?:live|daily)(?:\/|$)/.test(path);
-  if (!isReview || isLiveGame) return;
+  if ((!isReview && !isBotPractice) || isLiveGame) return;
 
   const PIECE_VALUE = { p: 1, n: 3, b: 3.25, r: 5, q: 9, k: 0 };
   const positionCache = new Map();
@@ -32,7 +33,7 @@
   panel.id = EXTENSION_ID;
   panel.innerHTML = `
     <header class="qs-header">
-      <div><span class="qs-mark">Q</span><span class="qs-brand">quietsquare</span><span class="qs-tag">review</span></div>
+      <div><span class="qs-mark">Q</span><span class="qs-brand">quietsquare</span><span class="qs-tag">${isBotPractice ? 'bot practice' : 'review'}</span></div>
       <button class="qs-minimize" type="button" aria-label="Minimize analysis">−</button>
     </header>
     <div class="qs-body">
